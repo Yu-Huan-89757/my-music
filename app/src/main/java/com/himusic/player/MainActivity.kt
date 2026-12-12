@@ -214,7 +214,7 @@ class MainActivity : AppCompatActivity() {
                 progressBar.visibility = if (newProgress >= 100) View.GONE else View.VISIBLE
             }
 
-            override fun onPermissionRequest(request: PermissionRequest): Boolean {
+            override fun onPermissionRequest(request: PermissionRequest) {
                 val needed = request.resources.orEmpty().mapNotNull { resource ->
                     when (resource) {
                         "android.webkit.resource.AUDIO_CAPTURE" ->
@@ -226,40 +226,44 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (needed.isEmpty()) {
                     request.deny()
-                    return true
+                    return
                 }
                 val missing = needed.filter {
                     checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
                 }
-                return if (missing.isEmpty()) {
+                if (missing.isEmpty()) {
                     request.grant(request.resources)
-                    true
                 } else {
                     pendingPermissions = request
                     permissionLauncher.launch(missing.toTypedArray())
-                    true
                 }
             }
 
             @Suppress("DEPRECATION")
             override fun onShowFileChooser(
-                webView: WebView,
-                filePathCallback: ValueCallback<Array<Uri>?>?,
-                fileChooserParams: FileChooserParams
+                webView: WebView?,
+                callback: ValueCallback<Array<Uri>>?,
+                params: android.webkit.WebChromeClient.FileChooserParams?
             ): Boolean {
                 this@MainActivity.filePathCallback?.onReceiveValue(null)
-                this@MainActivity.filePathCallback =
-                    @Suppress("UNCHECKED_CAST")
-                    filePathCallback as? ValueCallback<Array<Uri>>
+                this@MainActivity.filePathCallback = callback
 
-                val mime = fileChooserParams.mimeTypes?.firstOrNull()
-                    ?: fileChooserParams.accept.takeIf { it.isNotBlank() }
-                    ?: "*/*"
+                val p: android.webkit.WebChromeClient.FileChooserParams? = params
+                var mime: String = "*/*"
+                if (p != null) {
+                    // Real API: getAcceptTypes(), not mimeTypes/accept.
+                    val types: Array<String>? = p.acceptTypes
+                    if (types != null && types.isNotEmpty() && types[0].isNotBlank()) {
+                        mime = types[0]
+                    }
+                }
 
                 val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = mime
-                    if (fileChooserParams.mode == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                    if (p != null &&
+                        p.mode == android.webkit.WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
+                    ) {
                         putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                     }
                 }
@@ -463,11 +467,35 @@ class MainActivity : AppCompatActivity() {
               if (window.__hiMusicBridge) return;
               window.__hiMusicBridge = true;
 
+              // ---------- Selectors verified against the live site ----------
+              // The player is a React app. Confirmed DOM (see probe.js):
+              //   .pl-name-row > h1     -> "未在播放" or "歌名 - 歌手"
+              //   .pl-art              -> cover, exposed via CSS background-image
+              //   .pl-play             -> play/pause toggle (icon button, no label)
+              //   button[title="上一首"] -> previous
+              //   button[title="下一首"] -> next
+              //   audio                -> single <audio>, src assigned dynamically
+              var SEL = {
+                nameRow: '.pl-name-row',
+                art: '.pl-art',
+                play: '.pl-play',
+                prev: 'button[title="上一首"]',
+                next: 'button[title="下一首"]',
+                audio: 'audio'
+              };
+
               function media() {
-                return document.querySelector('audio') || document.querySelector('video');
+                return document.querySelector(SEL.audio) ||
+                       document.querySelector('video');
+              }
+              function q(sel) { return document.querySelector(sel); }
+              function click(sel) {
+                var el = q(sel);
+                if (!el) return false;
+                try { el.click(); return true; } catch (e) { return false; }
               }
 
-              // ---------- 1. Playback state -> native foreground service ----------
+              // ---------- 1. Real playback state -> native foreground service ----------
               var lastState = null;
               function report() {
                 var m = media();
@@ -488,96 +516,73 @@ class MainActivity : AppCompatActivity() {
               }
 
               attach();
-              var attachObserver = function() {
-                var target = document.documentElement || document.body;
-                if (!target || target.__hiMusicAttachObserved) return;
-                target.__hiMusicAttachObserved = true;
-                new MutationObserver(attach).observe(target, {
-                  childList: true, subtree: true
-                });
-              };
-              attachObserver();
-              setInterval(function() { attachObserver(); attach(); }, 2000);
 
-              window.__hiMusicControl = function(action) {
-                var m = media();
-                if (!m) return;
-                if (action === 'play') m.play().catch(function() {});
-                else if (action === 'pause') m.pause();
-              };
+              function safeObserve(fn, flag) {
+                var target = document.documentElement || document.body;
+                if (!target || target[flag]) return;
+                target[flag] = true;
+                try {
+                  new MutationObserver(fn).observe(target, {
+                    childList: true, subtree: true, characterData: true
+                  });
+                } catch (e) {}
+              }
+
+              safeObserve(attach, '__hiMusicAttachObserved');
+              setInterval(attach, 2000);
 
               // ---------- 2. Media Session -> lock screen / notification ----------
               if (!('mediaSession' in navigator)) return;
-
               var session = navigator.mediaSession;
 
-              // Best-effort metadata scrape. The site is third-party, so we guess
-              // from common patterns and from the <audio> attributes; if nothing
-              // is found we fall back to the document title.
-              function pickText(selectors) {
-                for (var i = 0; i < selectors.length; i++) {
-                  var el = document.querySelector(selectors[i]);
-                  if (!el) continue;
-                  var t = (el.getAttribute('title') || el.textContent || '').trim();
-                  if (t && t.length < 120) return t;
-                }
-                return '';
+              function textOf(el) {
+                if (!el) return '';
+                var t = (el.innerText || el.textContent || '').trim();
+                return t.length > 0 && t.length < 120 ? t : '';
               }
 
               function scrapeMeta() {
-                var m = media();
-                var title = pickText([
-                  '[data-testid*="title" i]',
-                  '[class*="song-title" i]', '[class*="track-title" i]',
-                  '[class*="song-name" i]', '[class*="track-name" i]',
-                  '[class*="music-title" i]', '[class*="playing-title" i]',
-                  '[class*="now-playing" i] [class*="title" i]',
-                  'h1', 'h2'
-                ]);
-                var artist = pickText([
-                  '[data-testid*="artist" i]',
-                  '[class*="artist" i]', '[class*="singer" i]',
-                  '[class*="performer" i]', '[class*="author" i]'
-                ]);
+                var row = q(SEL.nameRow);
+                var raw = textOf(row ? (row.querySelector('h1') || row) : null);
 
-                if (!title) {
-                  // Some players put the name on the <audio> element or <title>.
-                  title = (m && (m.getAttribute('title') || m.getAttribute('data-title'))) || '';
+                if (!raw || raw.indexOf('未在播放') === 0) {
+                  return { title: 'Hi Music', artist: '', artwork: [] };
                 }
-                if (!title) {
-                  title = (document.title || '').split(/[-|–—]/)[0].trim();
-                }
-                if (!artist) {
-                  var parts = (document.title || '').split(/[-|–—]/);
-                  if (parts.length > 1) artist = parts.slice(1).join('-').trim();
+
+                var title = raw, artist = '';
+                var parts = raw.split(/\s+[-–—]\s+/);
+                if (parts.length >= 2) {
+                  title = parts[0].trim();
+                  artist = parts.slice(1).join(' - ').trim();
                 }
 
                 var artwork = [];
-                var cover = document.querySelector(
-                  '[class*="cover" i] img, [class*="artwork" i] img, ' +
-                  '[class*="album" i] img, [class*="poster" i] img, ' +
-                  'img[class*="album" i], img[class*="cover" i]'
-                );
-                if (cover) {
-                  var src = cover.currentSrc || cover.src;
-                  if (src) artwork = [{ src: src }];
+                var art = q(SEL.art);
+                if (art) {
+                  var bg = '';
+                  try { bg = getComputedStyle(art).backgroundImage || ''; } catch (e) {}
+                  var m = bg.match(/url\(["']?([^"')]+)["']?\)/);
+                  if (m && m[1] && m[1].indexOf('data:') !== 0) {
+                    artwork = [{ src: m[1] }];
+                  }
+                  var img = art.querySelector('img');
+                  if (!artwork.length && img) {
+                    var s = img.currentSrc || img.src;
+                    if (s) artwork = [{ src: s }];
+                  }
                 }
 
-                return {
-                  title: title || 'Hi Music',
-                  artist: artist || '',
-                  album: '',
-                  artwork: artwork
-                };
+                return { title: title, artist: artist, album: '', artwork: artwork };
               }
 
+              var lastMetaKey = null;
               function updateMeta() {
                 try {
                   var info = scrapeMeta();
                   var key = info.title + '|' + info.artist +
                             '|' + (info.artwork[0] ? info.artwork[0].src : '');
-                  if (key === updateMeta.__lastKey) return;
-                  updateMeta.__lastKey = key;
+                  if (key === lastMetaKey) return;
+                  lastMetaKey = key;
                   session.metadata = new MediaMetadata(info);
                 } catch (e) {}
               }
@@ -588,11 +593,15 @@ class MainActivity : AppCompatActivity() {
 
               setHandler('play', function() {
                 var m = media();
-                if (m) m.play().catch(function() {});
+                if (!m) return;
+                if (m.paused) click(SEL.play);
+                else m.play().catch(function() {});
               });
               setHandler('pause', function() {
                 var m = media();
-                if (m) m.pause();
+                if (!m) return;
+                if (!m.paused) click(SEL.play);
+                else m.pause();
               });
               setHandler('seekbackward', function(details) {
                 var m = media();
@@ -611,50 +620,18 @@ class MainActivity : AppCompatActivity() {
                 if (!m || !details || typeof details.seekTime !== 'number') return;
                 m.currentTime = details.seekTime;
               });
-
-              // Next/prev: delegate to the page's own buttons when we can find
-              // them, so we don't have to reimplement playlist logic.
-              function clickBySelectors(selectors) {
-                for (var i = 0; i < selectors.length; i++) {
-                  var el = document.querySelector(selectors[i]);
-                  if (el) { el.click(); return true; }
-                }
-                return false;
-              }
-              setHandler('nexttrack', function() {
-                if (window.__hiMusicNext) { window.__hiMusicNext(); return; }
-                clickBySelectors([
-                  '[data-testid*="next" i]', '[aria-label*="next" i]',
-                  '[aria-label*="下一" i]', '[class*="next" i] button',
-                  'button[class*="next" i]'
-                ]);
-              });
-              setHandler('previoustrack', function() {
-                if (window.__hiMusicPrev) { window.__hiMusicPrev(); return; }
-                clickBySelectors([
-                  '[data-testid*="prev" i]', '[aria-label*="prev" i]',
-                  '[aria-label*="上一" i]', '[class*="prev" i] button',
-                  'button[class*="prev" i]'
-                ]);
-              });
-
-              // Keep metadata / position in sync.
-              function safeObserve() {
-                var target = document.documentElement || document.body;
-                if (!target || target.__hiMusicMetaObserved) return;
-                target.__hiMusicMetaObserved = true;
-                new MutationObserver(updateMeta).observe(target, {
-                  childList: true, subtree: true, characterData: true
-                });
-              }
+              // next/prev click the player's own buttons so its playlist logic runs.
+              setHandler('nexttrack', function() { click(SEL.next); });
+              setHandler('previoustrack', function() { click(SEL.prev); });
 
               updateMeta();
-              safeObserve();
-              setInterval(function() { safeObserve(); updateMeta(); }, 3000);
+              safeObserve(updateMeta, '__hiMusicMetaObserved');
+              setInterval(updateMeta, 2000);
 
+              // ---------- 3. Position state (lock-screen progress bar) ----------
               function syncPosition() {
                 var m = media();
-                if (!m || !m.duration || !isFinite(m.duration)) return;
+                if (!m || !m.duration || !isFinite(m.duration) || m.duration <= 0) return;
                 try {
                   session.setPositionState({
                     duration: m.duration,
@@ -664,7 +641,9 @@ class MainActivity : AppCompatActivity() {
                 } catch (e) {}
               }
               ['play', 'playing', 'timeupdate', 'loadedmetadata', 'seeked']
-                .forEach(function(ev) { document.addEventListener(ev, syncPosition, true); });
+                .forEach(function(ev) {
+                  document.addEventListener(ev, syncPosition, true);
+                });
             })();
         """.trimIndent()
     }

@@ -1,0 +1,24 @@
+{
+  "name": "my-music",
+  "version": "1.0.0",
+  "description": "把 https://hi-music-share.pages.dev/player 打包成安卓 APP，使用 WebView 实现。",
+  "main": "probe.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Yu-Huan-89757/my-music.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/Yu-Huan-89757/my-music/issues"
+  },
+  "homepage": "https://github.com/Yu-Huan-89757/my-music#readme",
+  "devDependencies": {
+    "playwright": "^1.66.0"
+  }
+}

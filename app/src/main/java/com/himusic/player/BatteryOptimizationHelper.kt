@@ -69,8 +69,6 @@ object BatteryOptimizationHelper {
                 "com.hihonor.systemmanager.ui.application.StartupAppActivity"))
             add(Component("com.huawei.systemmanager",
                 "com.huawei.systemmanager.appcontrol.activity.StartupNormalAppActivity"))
-            add(Component("com.huawei.systemmanager",
-                "com.huawei.systemmanager.appcontrol.activity.StartupNormalAppActivity"))
             // OPPO / OnePlus / realme (ColorOS)
             add(Component("com.coloros.safecenter",
                 "com.coloros.safecenter.permission.startup.StartupAppActivity"))
@@ -80,14 +78,14 @@ object BatteryOptimizationHelper {
                 "com.coloros.ophmgr.ui.appfunctions.autostartup.AutoStartupActivity"))
             add(Component("com.oplus.safecenter",
                 "com.oplus.safecenter.permission.startup.StartupAppActivity"))
-            // Generic
+            // Generic fallback: app details page (always exists).
             add(Component("com.android.settings",
-                "com.android.settings.Settings\$ManageApplicationsActivity"))
+                "com.android.settings.Settings"))
         }
 
         for (c in candidates) {
             val intent = Intent().apply {
-                setComponent(c.packageName, c.className)
+                component = android.content.ComponentName(c.packageName, c.className)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             val ok = runCatching {
