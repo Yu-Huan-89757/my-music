@@ -8,6 +8,7 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.os.Environment
 import android.view.View
 import android.webkit.ConsoleMessage
@@ -73,7 +74,9 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installCrashLogger()
         buildLayout()
+        showPreviousCrashIfAny()
         configureWebView()
 
         swipeRefresh.setOnRefreshListener { webView.reload() }
@@ -85,6 +88,63 @@ class MainActivity : AppCompatActivity() {
             webView.restoreState(savedInstanceState.getBundle(KEY_WEBVIEW) ?: Bundle())
         } else {
             webView.loadUrl(resolveStartUrl(intent))
+        }
+    }
+
+    /**
+     * Writes uncaught exceptions to a file so a crash can be diagnosed even
+     * without a USB connection. Harmless in production; remove if undesired.
+     */
+    private fun installCrashLogger() {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                val nl = System.lineSeparator()
+                val text = buildString {
+                    append("time: ").append(java.util.Date().toString()).append(nl)
+                    append("thread: ").append(thread.name).append(nl)
+                    append(android.util.Log.getStackTraceString(throwable))
+                }
+                // Write to several places so the file is reachable without adb.
+                runCatching { java.io.File(filesDir, "last_crash.txt").writeText(text) }
+                runCatching {
+                    val ext = getExternalFilesDir(null)
+                    if (ext != null) {
+                        java.io.File(ext, "last_crash.txt").writeText(text)
+                    }
+                }
+                Log.e(TAG, "UNCAUGHT", throwable)
+            }
+            previous?.uncaughtException(thread, throwable)
+        }
+    }
+
+    /** Shows the previous run's crash so it can be reported without adb. */
+    private fun showPreviousCrashIfAny() {
+        val candidates = listOfNotNull(
+            java.io.File(filesDir, "last_crash.txt"),
+            getExternalFilesDir(null)?.let { java.io.File(it, "last_crash.txt") }
+        )
+        val file = candidates.firstOrNull { it.exists() } ?: return
+        val text = runCatching { file.readText() }.getOrNull().orEmpty()
+        if (text.isBlank()) return
+
+        runCatching {
+            androidx.appcompat.app.AlertDialog.Builder(this)
+                .setTitle("上次崩溃日志")
+                .setMessage(text.take(4000))
+                .setPositiveButton("复制并关闭") { _, _ ->
+                    runCatching {
+                        val cm = getSystemService(android.content.ClipboardManager::class.java)
+                        cm?.setPrimaryClip(
+                            android.content.ClipData.newPlainText("crash", text)
+                        )
+                        Toast.makeText(this, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                .setNegativeButton("关闭", null)
+                .show()
+            runCatching { file.delete() }
         }
     }
 
@@ -348,9 +408,16 @@ class MainActivity : AppCompatActivity() {
     inner class WebAppInterface {
         @android.webkit.JavascriptInterface
         fun onPlaybackState(isPlaying: Boolean) {
-            runOnUiThread {
-                if (isPlaying) PlaybackService.start(this@MainActivity)
-                else PlaybackService.stop(this@MainActivity)
+            // Called on the WebView JS thread. Every failure mode is contained:
+            // losing the foreground boost must never interrupt playback.
+            Log.i(TAG, "onPlaybackState isPlaying=$isPlaying")
+            runCatching {
+                runOnUiThread {
+                    runCatching {
+                        if (isPlaying) PlaybackService.start(this@MainActivity)
+                        else PlaybackService.stop(this@MainActivity)
+                    }.onFailure { Log.w(TAG, "playback service toggle failed", it) }
+                }
             }
         }
     }
@@ -455,6 +522,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        private const val TAG = "HiMusic"
         private const val SITE_HOST = "hi-music-share.pages.dev"
         private const val START_URL = "https://hi-music-share.pages.dev/player"
         private const val KEY_WEBVIEW = "webview_state"

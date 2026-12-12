@@ -11,18 +11,26 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 
 /**
  * Keeps the process at foreground priority while audio is playing.
  *
- * Design notes for aggressive OEM ROMs (Honor MagicOS 9 / OPPO ColorOS 15):
- *  - The service is started from a real "playing" signal, never from onStop(),
- *    so Android 14+'s mediaPlayback-type requirement is satisfied.
- *  - A partial WakeLock is held so the CPU does not deep-sleep and stall the
- *    WebView's audio thread when the screen turns off.
- *  - START_NOT_STICKY: if the process is killed we must NOT resurrect a
- *    "playing" notification for audio that no longer exists.
+ * Hard-won design notes (an earlier version crashed the app as soon as Play was
+ * pressed):
+ *
+ *  1. The audio lives in a WebView, so Android sees NO MediaSession. On API 34+
+ *     a "mediaPlayback" typed foreground service is rejected for that reason.
+ *     "specialUse" is tried first because it has no such requirement.
+ *  2. If promotion fails we must not call stopSelf() bare: the system was
+ *     promised a foreground service by startForegroundService() and raises
+ *     RemoteServiceException. stopForeground + stopSelf is used instead, and
+ *     every call is wrapped so nothing propagates to the main thread.
+ *  3. A partial WakeLock stops the CPU deep-sleeping and stalling the WebView
+ *     audio thread when the screen turns off (MagicOS / ColorOS).
+ *  4. START_NOT_STICKY: if the process dies we must not resurrect a "playing"
+ *     notification for audio that no longer exists.
  */
 class PlaybackService : Service() {
 
@@ -30,52 +38,60 @@ class PlaybackService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        createChannel()
+        runCatching { createChannel() }
+            .onFailure { Log.w(TAG, "createChannel failed", it) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // If the system restarted us (START_NOT_STICKY means it should not, but
-        // some ROMs do it anyway) there is no real playback session.
-        if (intent == null && flags and START_FLAG_REDELIVERY != 0) {
-            stopSelf(startId)
-            return START_NOT_STICKY
-        }
-
-        // When launched via startForegroundService(), Android REQUIRES a
-        // startForeground() call within ~5s or it throws
-        // ForegroundServiceDidNotStartInTimeException. So this happens first,
-        // even for the STOP action.
-        val notification = buildNotification()
-        val promoted = try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                )
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
-            }
-            true
-        } catch (e: Exception) {
-            // Android 12+ may refuse a background FGS start; Android 14+ may
-            // refuse mediaPlayback without an active session. Audio keeps
-            // playing inside the WebView — we just lose the priority boost.
-            false
-        }
-
         if (intent?.action == ACTION_STOP) {
-            stopPlayback()
+            runCatching { stopPlayback() }
             return START_NOT_STICKY
         }
+
+        val promoted = runCatching { promoteToForeground() }
+            .onFailure { Log.w(TAG, "promoteToForeground failed", it) }
+            .getOrDefault(false)
 
         if (!promoted) {
-            stopSelf(startId)
+            Log.w(TAG, "not promoted to foreground; stopping service")
+            runCatching { stopPlayback() }
             return START_NOT_STICKY
         }
 
-        acquireWakeLock()
+        runCatching { acquireWakeLock() }
+            .onFailure { Log.w(TAG, "acquireWakeLock failed", it) }
+
         return START_NOT_STICKY
+    }
+
+    /** Tries each legal foreground-service type, newest Android first. */
+    private fun promoteToForeground(): Boolean {
+        val notification = buildNotification()
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notification)
+            return true
+        }
+
+        val types = mutableListOf<Int>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            types.add(ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        }
+        types.add(ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            types.add(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        }
+
+        for (type in types) {
+            val ok = runCatching {
+                startForeground(NOTIFICATION_ID, notification, type)
+                true
+            }.onFailure {
+                Log.w(TAG, "startForeground(type=$type) rejected", it)
+            }.getOrDefault(false)
+            if (ok) return true
+        }
+        return false
     }
 
     private fun acquireWakeLock() {
@@ -118,7 +134,8 @@ class PlaybackService : Service() {
             .setContentText("正在后台播放")
             .setSmallIcon(R.drawable.ic_stat_music)
             .setContentIntent(contentIntent)
-            .addAction(0, "停止", stopIntent)
+            // A real icon resource: passing 0 here throws and crashes the app.
+            .addAction(R.drawable.ic_stat_music, "停止", stopIntent)
             .setOngoing(true)
             .setSilent(true)
             .setShowWhen(false)
@@ -145,22 +162,22 @@ class PlaybackService : Service() {
     }
 
     private fun stopPlayback() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        } else {
-            @Suppress("DEPRECATION")
-            stopForeground(true)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
         }
         releaseWakeLock()
-        stopSelf()
+        runCatching { stopSelf() }
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Honor/OPPO often kill the whole process when the task is swiped away.
-        // If audio is genuinely playing we want to survive that; if not, quit.
         super.onTaskRemoved(rootIntent)
         if (wakeLock?.isHeld != true) {
-            stopPlayback()
+            runCatching { stopPlayback() }
         }
     }
 
@@ -172,19 +189,22 @@ class PlaybackService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
+        private const val TAG = "HiMusicSvc"
         private const val CHANNEL_ID = "hi_music_playback"
         private const val NOTIFICATION_ID = 1001
         private const val ACTION_STOP = "com.himusic.player.STOP_PLAYBACK"
-        private const val WAKE_LOCK_TIMEOUT_MS = 3L * 60 * 60 * 1000 // 3h safety cap
+        private const val WAKE_LOCK_TIMEOUT_MS = 3L * 60 * 60 * 1000 // 3h cap
 
         fun start(context: Context) {
-            val intent = Intent(context, PlaybackService::class.java)
             runCatching {
+                val intent = Intent(context, PlaybackService::class.java)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     context.startForegroundService(intent)
                 } else {
                     context.startService(intent)
                 }
+            }.onFailure {
+                Log.w(TAG, "could not start PlaybackService", it)
             }
         }
 

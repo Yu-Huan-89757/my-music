@@ -1,12 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Small monochrome status-bar icon (must be flat white-on-transparent). -->
-<vector xmlns:android="http://schemas.android.com/apk/android"
+<!--
+  Status-bar notification icon.
+
+  Requirements for this drawable (violating them crashes the app with
+  BadForegroundServiceNotificationException "Couldn't create icon"):
+    - correct android namespace (apk/res/android)
+    - flat white silhouette on a transparent background
+    - no tint, no gradient, no stroke (the system renders it monochrome)
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
     android:viewportWidth="24"
-    android:viewportHeight="24"
-    android:tint="#FFFFFF">
+    android:viewportHeight="24">
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M12,3v10.55A4,4 0 1,0 14,17V7h4V3h-6z" />
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,3 L12,13.55 A4,4 0 1,0 14,17 L14,7 L18,7 L18,3 Z" />
 </vector>
